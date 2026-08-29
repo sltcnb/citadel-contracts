@@ -1,83 +1,77 @@
-# citadel_contracts — The Shared Contract Package
+# citadel-contracts
 
-> The only thing the tools are allowed to import from each other.
+The shared contract surface every [Citadel](https://github.com/sltcnb/citadel) tool depends on.
 
-**Status: built · shared** — the pip-installable package every Citadel tool depends on.
+This package defines what a forensic event looks like, what a parser has to implement, and what an analysis module has to return. Babel, Sluice, Anvil and the rest depend on this package and never on each other, so a parser written against these contracts works anywhere in the suite without pulling the suite in.
 
-`citadel_contracts` is how the suite stays standalone-first: tools never import each other's internals; they import *this* package and exchange data through its types and validators. It is the Python embodiment of the suite's language-neutral schemas (see [below](#the-language-neutral-schemas)), which are vendored into this repo from the platform monorepo, [github.com/sltcnb/citadel](https://github.com/sltcnb/citadel). It is dependency-free (Python 3.11+; `jsonschema` optional for full schema validation) and has **no `brick.yaml`** — it is a library, not a pipeline stage.
+It has no required dependencies.
 
 ## Install
 
 ```bash
 pip install git+https://github.com/sltcnb/citadel-contracts
-# or, for development:
-git clone https://github.com/sltcnb/citadel-contracts
-pip install -e citadel-contracts
 ```
 
-The core validator has zero dependencies; add the `validate` extra (`pip install "citadel-contracts[validate]"`) for full JSON-Schema validation via `jsonschema>=4`.
+Python 3.11 or newer. Imports as `citadel_contracts`.
 
-## What it exports
+## What is in here
 
-**Parser contract** — `BasePlugin` (the Babel parser ABC: `can_handle → setup → parse → teardown`), `PluginContext`, `PluginError`/`PluginParseError`/`PluginFatalError`, `STRUCTURED_ARTIFACTS` (types that must carry a `raw` record), `classify_os()`, `iso_z()`.
+| Module | Contents |
+|---|---|
+| `parser.py` | `BasePlugin`, the contract every Babel parser implements |
+| `module.py` | The analysis module contract used by Anvil |
+| `validator.py` | `validate_forensic_event`, the runtime check |
+| `mapping.py` | `MappingSpec`, declarative field mapping and source detection |
+| `finding.py` | Finding objects produced by analysis modules |
+| `capabilities.py` | Capability declarations that drive the Citadel UI |
+| `sdk.py` | Helpers for authoring a parser |
+| `logship.py`, `redis_conn.py` | Log shipping and Redis connection helpers |
+| `contracts/` | The versioned JSON Schemas themselves |
 
-**ForensicEvent validation** — `validate_forensic_event(event, schema_path=None, require_z=True) → (ok, error)` and `is_valid_forensic_event(...)`. Enforces required `timestamp` (ISO-8601 **Z**) + `message`, and `raw` for structured types.
-
-**Anvil module contract** — `BaseModule` (analyzer ABC), `Result` (findings + artifacts + metrics, with `.to_dict()`).
-
-**Finding schema** — `Finding` dataclass, `make_finding()`, `SEVERITIES`, `KINDS` (ioc, anomaly, mitre, killchain, entity, proctree, module, copilot, baseline, manual).
-
-**Capability advertisement** — `CapabilityManifest`, `Capability`, `InputField`, `FIELD_TYPES`, `PLATFORMS`, `manifest_from_dict()`, `register_capability()`, `capabilities_redis_key()` — the schema behind every tool's `capabilities.yaml`.
-
-**Declarative mapping engine** — `MappingSpec`, `apply_mapping()`, `detect_spec()`, `iter_records()`, `render_template()`, `register_transform()` — YAML-declared mapping of structured logs to `ForensicEvent`.
-
-**Authoring SDK** — the `@parser` decorator, the `event(...)` builder, and `Ctx` (cheap `.text()`/`.lines()`/`.json()`/`.jsonl()` readers).
-
-**Observability** — `setup_json_logging()`, `JsonFormatter`, `attach_redis_logs()`, `RedisLogHandler`, `log_stream_key()`, `tool_logger()` — shared structured logging + capped Redis log streams (`citadel:logs:<service>`).
-
-## How a tool uses it
-
-```toml
-# pyproject.toml — inside the Citadel platform monorepo (path dependency)
-citadel-contracts = { path = "../../tools/citadel_contracts" }
-
-# pyproject.toml — standalone tool repo (git dependency)
-citadel-contracts = { git = "https://github.com/sltcnb/citadel-contracts" }
-```
+## Validating an event
 
 ```python
-from citadel_contracts import BasePlugin, validate_forensic_event, event
+from citadel_contracts import validate_forensic_event
+
+validate_forensic_event(event)  # raises if the event does not satisfy the schema
 ```
 
-Subclass `BasePlugin` and implement `can_handle()` + `parse()`; yield `ForensicEvent`-shaped dicts (or build them with `event(...)`). The Babel loader discovers the subclass and validates each event against the contract before indexing.
+## Writing a parser
 
-## The language-neutral schemas
+```python
+from citadel_contracts import BasePlugin
 
-Anything that crosses a tool boundary in the suite is defined by these files. They are versioned in the platform monorepo and are being vendored into this repo (under `contracts/`) so it stands alone as the single contract source:
+class MyPlugin(BasePlugin):
+    supported_mime_types = ["application/x-my-log"]
+    handled_filenames = ["my_app.log"]
 
-| File | Purpose |
-|------|---------|
-| `forensic_event.schema.json` | The canonical event a Babel parser yields, before Rosetta enriches it to full ECS. |
-| `ecs_extension.md` | The ECS v8 + OSSEM fields Rosetta adds on top of a ForensicEvent. |
-| `bundle_manifest.schema.json` | The portable evidence bundle Talon hands to Sluice (`manifest.json` inside `bundle/`). |
-| `brick.schema.json` | The per-tool manifest declaring inputs, outputs, schema versions, deps, health. |
-| `collector.proto` | The gRPC service between the Talon remote agent and Sluice/Citadel. |
-| `bus_topics.md` | The Redis-Streams/NATS/Kafka topic contract for the async pipeline. |
-
-`citadel_contracts` is the Python implementation tools link against: `validate_forensic_event` enforces the load-bearing ForensicEvent rules in plain Python, and checks the full `forensic_event` JSON Schema when `jsonschema` is installed and a `schema_path` is passed.
-
-## Tests
-
-```bash
-pytest test_validator.py   # or: pytest .
+    def parse(self, path, ctx):
+        yield {...}  # a ForensicEvent
 ```
+
+Anything you yield is validated against `contracts/forensic_event/v1.json` before it reaches the bus.
+
+## Mapping specs
+
+`MappingSpec` turns a YAML description of a log source into a detector and a field mapper, so a new cloud or identity source is a config file rather than Python. Babel's `cloud_audit` parser is built entirely this way.
+
+```python
+from citadel_contracts.mapping import MappingSpec
+from citadel_contracts import detect_spec, apply_mapping
+
+spec = MappingSpec.from_dict(yaml.safe_load(open("aws_cloudtrail.yaml")))
+```
+
+## Versioning
+
+Schemas are versioned in the path (`contracts/forensic_event/v1.json`). A breaking change gets a new version directory rather than an edit in place. Stream naming for the Redis bus is specified in `bus_topics.md`.
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE) — run, modify and self-host for any
-**noncommercial** purpose. Commercial use requires prior written authorization
-signed by the copyright holder. See [LICENSING.md](LICENSING.md).
+[PolyForm Noncommercial 1.0.0](LICENSE). Run, modify and self-host it for any noncommercial purpose. Commercial use needs written authorization from the copyright holder; see [LICENSING.md](LICENSING.md).
 
----
+This is a source-available license, not an OSI-approved open source license.
 
-Part of the **[Citadel](https://github.com/sltcnb/citadel)** DFIR suite — every Citadel tool depends on this package.
+## Related
+
+[Citadel](https://github.com/sltcnb/citadel) · [Babel](https://github.com/sltcnb/babel) · [Sluice](https://github.com/sltcnb/sluice) · [Anvil](https://github.com/sltcnb/anvil)
